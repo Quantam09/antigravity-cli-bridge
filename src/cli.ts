@@ -1,0 +1,480 @@
+#!/usr/bin/env node
+import { Command } from "commander";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { BridgeEngine } from "./bridge.js";
+import { loadConfig, normalizeAgentName } from "./config.js";
+import { startMcpStdioServer } from "./mcp-server.js";
+import { buildSetupGuides, writeJsonMcpConfig } from "./setup-guides.js";
+import type { CollabMode, PermissionMode } from "./types.js";
+
+const COLORS = {
+  reset: "\x1b[0m",
+  bold: "\x1b[1m",
+  dim: "\x1b[2m",
+  cyan: "\x1b[36m",
+  green: "\x1b[32m",
+  yellow: "\x1b[33m",
+  magenta: "\x1b[35m",
+  red: "\x1b[31m",
+  blue: "\x1b[34m",
+};
+
+const AGENT_COLOR_MAP: Record<string, string> = {
+  antigravity: COLORS.cyan,
+  claude: COLORS.magenta,
+  codex: COLORS.green,
+  kimi: COLORS.yellow,
+};
+
+function colorAgent(agent: string): string {
+  const c = AGENT_COLOR_MAP[agent] ?? COLORS.blue;
+  return `${COLORS.bold}${c}${agent}${COLORS.reset}`;
+}
+
+function resolveDistCliPath(): string {
+  const currentFile = fileURLToPath(import.meta.url);
+  return path.resolve(currentFile);
+}
+
+const program = new Command();
+
+program
+  .name("agy-bridge")
+  .description(
+    "Bidirectional MCP server & multi-agent orchestrator bridging Antigravity CLI, Codex CLI, Claude Code CLI, and Kimi CLI",
+  )
+  .version("0.1.0");
+
+// --- mcp ---
+program
+  .command("mcp")
+  .description("Start the MCP server over stdio (for Antigravity, Codex, Claude Code, Kimi)")
+  .option("--cwd <dir>", "Base directory for loading local agy-bridge.config.json")
+  .action(async (opts: { cwd?: string }) => {
+    await startMcpStdioServer(opts.cwd);
+  });
+
+// --- ask / delegate ---
+program
+  .command("ask")
+  .alias("delegate")
+  .description("Delegate a task to another CLI agent with optional persistent session resume")
+  .argument("<agent>", "Target CLI: antigravity (agy), codex, claude, kimi, or custom")
+  .argument("<prompt...>", "Prompt text to send")
+  .option("-s, --session <id>", "Resume an existing bridge session ID")
+  .option("-m, --model <model>", "Model override for the target CLI")
+  .option("--effort <level>", "Reasoning effort (for Antigravity CLI)")
+  .option("-C, --cwd <dir>", "Working directory", process.cwd())
+  .option("--read-only", "Run in read-only / plan mode instead of default workspace-write")
+  .option("-t, --timeout <seconds>", "Timeout in seconds", (v) => Number(v))
+  .option("--context <text>", "Extra system context prepended to the prompt")
+  .option("--json", "Emit machine-readable JSON output")
+  .action(
+    async (
+      agent: string,
+      promptParts: string[],
+      opts: {
+        session?: string;
+        model?: string;
+        effort?: string;
+        cwd: string;
+        readOnly?: boolean;
+        timeout?: number;
+        context?: string;
+        json?: boolean;
+      },
+    ) => {
+      const prompt = promptParts.join(" ");
+      const config = loadConfig(opts.cwd);
+      const engine = new BridgeEngine(config);
+      const permissionMode: PermissionMode = opts.readOnly
+        ? "read-only"
+        : config.defaultPermissionMode;
+
+      let streamedAny = false;
+      const { session, result } = await engine.delegate({
+        agent,
+        prompt,
+        sessionId: opts.session,
+        cwd: opts.cwd,
+        model: opts.model,
+        effort: opts.effort,
+        permissionMode,
+        timeoutSeconds: opts.timeout,
+        systemContext: opts.context,
+        onDelta: opts.json
+          ? undefined
+          : (chunk) => {
+              streamedAny = true;
+              process.stdout.write(chunk);
+            },
+      });
+
+      if (opts.json) {
+        process.stdout.write(
+          JSON.stringify(
+            {
+              ok: result.ok,
+              agent: session.agent,
+              sessionId: session.id,
+              providerSessionId: session.providerSessionId,
+              durationMs: result.durationMs,
+              usage: result.usage,
+              response: result.response,
+              error: result.error,
+            },
+            null,
+            2,
+          ) + "\n",
+        );
+      } else {
+        if (!streamedAny && result.response) {
+          process.stdout.write(result.response + "\n");
+        } else if (streamedAny) {
+          process.stdout.write("\n");
+        }
+        if (!result.ok) {
+          process.stderr.write(`${COLORS.red}Error:${COLORS.reset} ${result.error}\n`);
+        }
+        process.stderr.write(
+          `${COLORS.dim}[${session.agent}] session=${session.id} (${(
+            result.durationMs / 1000
+          ).toFixed(1)}s)${COLORS.reset}\n`,
+        );
+      }
+
+      if (!result.ok) process.exitCode = 1;
+    },
+  );
+
+// --- collab ---
+program
+  .command("collab")
+  .description("Run a multi-round collaboration, debate, or review between two or more CLIs")
+  .argument("[topic...]", "Task, problem, or debate topic (omit when resuming --room)")
+  .option(
+    "-a, --agents <list>",
+    "Comma-separated participating CLIs (e.g. agy,claude or codex,kimi)",
+    "antigravity,claude",
+  )
+  .option("--mode <mode>", "Collaboration mode: collaborate | debate | review", "collaborate")
+  .option("-r, --rounds <n>", "Number of rounds", (v) => Number(v), 3)
+  .option("--room <id>", "Continue an existing collaboration room ID")
+  .option("--follow-up <text>", "Additional guidance when continuing a room")
+  .option("-C, --cwd <dir>", "Shared workspace directory", process.cwd())
+  .option("--read-only", "Run participants in read-only mode instead of default write access")
+  .option("-t, --timeout <seconds>", "Per-turn timeout in seconds", (v) => Number(v))
+  .option("--json", "Emit machine-readable JSON output")
+  .action(
+    async (
+      topicParts: string[],
+      opts: {
+        agents: string;
+        mode: string;
+        rounds: number;
+        room?: string;
+        followUp?: string;
+        cwd: string;
+        readOnly?: boolean;
+        timeout?: number;
+        json?: boolean;
+      },
+    ) => {
+      const topic = topicParts.join(" ").trim();
+      const participants = opts.agents
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const mode = (["collaborate", "debate", "review"].includes(opts.mode)
+        ? opts.mode
+        : "collaborate") as CollabMode;
+
+      const config = loadConfig(opts.cwd);
+      const engine = new BridgeEngine(config);
+      const permissionMode: PermissionMode = opts.readOnly
+        ? "read-only"
+        : config.defaultPermissionMode;
+
+      if (!opts.json) {
+        process.stderr.write(
+          `${COLORS.bold}Starting ${mode}${COLORS.reset} with ${participants
+            .map((p) => colorAgent(normalizeAgentName(p)))
+            .join(" <-> ")} (${permissionMode}, ${opts.rounds} rounds)\n`,
+        );
+      }
+
+      const room = await engine.collaborate({
+        roomId: opts.room,
+        participants: opts.room ? undefined : participants,
+        topic: opts.room ? undefined : topic,
+        followUp: opts.followUp,
+        mode,
+        maxRounds: opts.rounds,
+        cwd: opts.cwd,
+        permissionMode,
+        timeoutSeconds: opts.timeout,
+        onTurnStart: opts.json
+          ? undefined
+          : ({ round, maxRounds, agent, role }) => {
+              process.stderr.write(
+                `\n${COLORS.bold}=== Round ${round}/${maxRounds} · ${colorAgent(
+                  agent,
+                )} ${COLORS.dim}(${role})${COLORS.reset} ===\n`,
+              );
+            },
+        onTurnComplete: opts.json
+          ? undefined
+          : (msg) => {
+              process.stdout.write(msg.content + "\n");
+              if (msg.blackboardUpdates?.length) {
+                process.stderr.write(
+                  `${COLORS.dim}  ↳ Updated blackboard keys: ${msg.blackboardUpdates
+                    .map((u) => u.key)
+                    .join(", ")}${COLORS.reset}\n`,
+                );
+              }
+              if (msg.signaledDone) {
+                process.stderr.write(
+                  `${COLORS.green}  ✓ ${msg.agent} signaled completion/consensus${COLORS.reset}\n`,
+                );
+              }
+            },
+      });
+
+      if (opts.json) {
+        process.stdout.write(JSON.stringify(room, null, 2) + "\n");
+      } else {
+        process.stderr.write(
+          `\n${COLORS.bold}Room ${room.id} finished:${COLORS.reset} ${room.status} — ${room.summary}\n`,
+        );
+        const bbKeys = Object.keys(room.blackboard);
+        if (bbKeys.length > 0) {
+          process.stderr.write(
+            `${COLORS.dim}Blackboard keys: ${bbKeys.join(", ")} (inspect with: agy-bridge blackboard ${room.id})${COLORS.reset}\n`,
+          );
+        }
+      }
+
+      if (room.status === "error") process.exitCode = 1;
+    },
+  );
+
+// --- blackboard ---
+program
+  .command("blackboard")
+  .description("Read or update a collaboration room's shared blackboard")
+  .argument("<roomId>", "Collaboration room ID")
+  .option("--set <key=value>", "Set a blackboard entry")
+  .option("--append <key=value>", "Append to a blackboard entry")
+  .option("--by <agent>", "Author name for the update", "user")
+  .option("--json", "Emit JSON output")
+  .action(
+    (
+      roomId: string,
+      opts: { set?: string; append?: string; by: string; json?: boolean },
+    ) => {
+      const config = loadConfig();
+      const engine = new BridgeEngine(config);
+
+      const kv = opts.set ?? opts.append;
+      if (kv) {
+        const eq = kv.indexOf("=");
+        if (eq <= 0) {
+          throw new Error('Expected "key=value" format.');
+        }
+        const key = kv.slice(0, eq).trim();
+        const value = kv.slice(eq + 1);
+        const entry = engine.updateBlackboard({
+          roomId,
+          key,
+          value,
+          append: Boolean(opts.append),
+          updatedBy: opts.by,
+        });
+        process.stdout.write(
+          opts.json
+            ? JSON.stringify(entry, null, 2) + "\n"
+            : `Updated [${entry.key}] in ${roomId}\n`,
+        );
+        return;
+      }
+
+      const bb = engine.readBlackboard(roomId);
+      if (opts.json) {
+        process.stdout.write(JSON.stringify(bb, null, 2) + "\n");
+        return;
+      }
+      const entries = Object.values(bb);
+      if (entries.length === 0) {
+        process.stdout.write(`Blackboard for ${roomId} is empty.\n`);
+        return;
+      }
+      for (const e of entries) {
+        process.stdout.write(
+          `${COLORS.bold}## ${e.key}${COLORS.reset} ${COLORS.dim}(by ${e.updatedBy} @ ${e.updatedAt})${COLORS.reset}\n${e.value}\n\n`,
+        );
+      }
+    },
+  );
+
+// --- sessions ---
+program
+  .command("sessions")
+  .description("List, inspect, or delete saved delegation sessions")
+  .option("--show <id>", "Show full session JSON/transcript")
+  .option("--delete <id>", "Delete a session by ID")
+  .option("--json", "Emit JSON output")
+  .action((opts: { show?: string; delete?: string; json?: boolean }) => {
+    const engine = new BridgeEngine(loadConfig());
+    if (opts.delete) {
+      const ok = engine.store.deleteSession(opts.delete);
+      process.stdout.write(ok ? `Deleted ${opts.delete}\n` : `Not found: ${opts.delete}\n`);
+      return;
+    }
+    if (opts.show) {
+      const s = engine.store.getSession(opts.show);
+      if (!s) {
+        process.stderr.write(`Session not found: ${opts.show}\n`);
+        process.exitCode = 1;
+        return;
+      }
+      process.stdout.write(JSON.stringify(s, null, 2) + "\n");
+      return;
+    }
+    const list = engine.store.listSessions();
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(list, null, 2) + "\n");
+      return;
+    }
+    if (list.length === 0) {
+      process.stdout.write("No saved sessions.\n");
+      return;
+    }
+    for (const s of list) {
+      process.stdout.write(
+        `${s.id}  ${colorAgent(s.agent)}  turns=${s.turns.length}  cwd=${s.cwd}  updated=${s.updatedAt}\n`,
+      );
+    }
+  });
+
+// --- rooms ---
+program
+  .command("rooms")
+  .description("List, inspect, or delete saved multi-agent collaboration rooms")
+  .option("--show <id>", "Show full room JSON/transcript")
+  .option("--delete <id>", "Delete a room by ID")
+  .option("--json", "Emit JSON output")
+  .action((opts: { show?: string; delete?: string; json?: boolean }) => {
+    const engine = new BridgeEngine(loadConfig());
+    if (opts.delete) {
+      const ok = engine.store.deleteRoom(opts.delete);
+      process.stdout.write(ok ? `Deleted ${opts.delete}\n` : `Not found: ${opts.delete}\n`);
+      return;
+    }
+    if (opts.show) {
+      const r = engine.store.getRoom(opts.show);
+      if (!r) {
+        process.stderr.write(`Room not found: ${opts.show}\n`);
+        process.exitCode = 1;
+        return;
+      }
+      process.stdout.write(JSON.stringify(r, null, 2) + "\n");
+      return;
+    }
+    const list = engine.store.listRooms();
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(list, null, 2) + "\n");
+      return;
+    }
+    if (list.length === 0) {
+      process.stdout.write("No collaboration rooms.\n");
+      return;
+    }
+    for (const r of list) {
+      process.stdout.write(
+        `${r.id}  [${r.status}]  ${r.participants.join(" <-> ")}  rounds=${r.currentRound}  topic=${r.topic.slice(0, 60)}\n`,
+      );
+    }
+  });
+
+// --- doctor ---
+program
+  .command("doctor")
+  .description("Check installed CLI agents (agy, codex, claude, kimi) and bridge configuration")
+  .option("--json", "Emit JSON output")
+  .action(async (opts: { json?: boolean }) => {
+    const config = loadConfig();
+    const engine = new BridgeEngine(config);
+    const results = await engine.healthCheck();
+
+    if (opts.json) {
+      process.stdout.write(
+        JSON.stringify({ config: { ...config, agents: undefined }, agents: results }, null, 2) +
+          "\n",
+      );
+      return;
+    }
+
+    process.stdout.write(`${COLORS.bold}Antigravity CLI Bridge — Doctor${COLORS.reset}\n`);
+    process.stdout.write(
+      `Data dir: ${config.dataDir} | Default permission: ${config.defaultPermissionMode} | Max depth: ${config.maxRecursionDepth}\n\n`,
+    );
+
+    for (const r of results) {
+      const badge = r.available
+        ? `${COLORS.green}OK${COLORS.reset}     `
+        : `${COLORS.red}MISSING${COLORS.reset}`;
+      const detail = r.available
+        ? `${r.resolvedPath} (${r.version ?? "unknown"})`
+        : r.error ?? "not found";
+      process.stdout.write(`  ${badge}  ${colorAgent(r.agent).padEnd(24)}  ${detail}\n`);
+    }
+  });
+
+// --- setup ---
+program
+  .command("setup")
+  .description("Print or install MCP registration config for Antigravity, Codex, Claude Code, and Kimi CLI")
+  .argument("[agent]", "Optional specific agent: antigravity | claude | codex | kimi")
+  .option("--write", "Automatically merge the MCP entry into the JSON config file (antigravity, claude, kimi)")
+  .action((agentArg: string | undefined, opts: { write?: boolean }) => {
+    const distCliPath = resolveDistCliPath();
+    const guides = buildSetupGuides(distCliPath);
+    const target = agentArg ? normalizeAgentName(agentArg) : undefined;
+    const filtered = target ? guides.filter((g) => g.agent === target) : guides;
+
+    if (filtered.length === 0) {
+      process.stderr.write(`Unknown setup target "${agentArg}". Use: antigravity, claude, codex, kimi\n`);
+      process.exitCode = 1;
+      return;
+    }
+
+    for (const g of filtered) {
+      if (opts.write) {
+        if (g.agent === "codex") {
+          process.stdout.write(
+            `[${g.title}] Run the Codex CLI command directly:\n  ${g.cliCommand}\n\n`,
+          );
+        } else {
+          const res = writeJsonMcpConfig(g.configPath, distCliPath);
+          process.stdout.write(
+            `[${g.title}] ${res.created ? "Created" : "Updated"} ${res.configPath}\n`,
+          );
+        }
+        continue;
+      }
+
+      process.stdout.write(`${COLORS.bold}=== ${g.title} ===${COLORS.reset}\n`);
+      if (g.cliCommand) {
+        process.stdout.write(`Command:\n  ${g.cliCommand}\n\n`);
+      }
+      process.stdout.write(`Config file: ${g.configPath}\n${g.snippet}\n`);
+      process.stdout.write(`${COLORS.dim}${g.notes}${COLORS.reset}\n\n`);
+    }
+  });
+
+program.parseAsync(process.argv).catch((err) => {
+  process.stderr.write(`${COLORS.red}Fatal:${COLORS.reset} ${err instanceof Error ? err.message : String(err)}\n`);
+  process.exit(1);
+});

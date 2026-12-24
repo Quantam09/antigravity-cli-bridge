@@ -1,0 +1,23 @@
+{
+  "defaultPermissionMode": "write",
+  "defaultTimeoutSeconds": 300,
+  "maxRecursionDepth": 3,
+  "agents": {
+    "antigravity": {
+      "command": "agy",
+      "adapter": "antigravity"
+    },
+    "codex": {
+      "command": "codex",
+      "adapter": "codex"
+    },
+    "claude": {
+      "command": "claude",
+      "adapter": "claude"
+    },
+    "kimi": {
+      "command": "kimi",
+      "adapter": "kimi"
+    }
+  }
+}
