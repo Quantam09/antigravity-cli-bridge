@@ -3,6 +3,7 @@ import { checkAllAgentsHealth, runAgent } from "./adapters/index.js";
 import { normalizeAgentName } from "./config.js";
 import { BridgeStore, generateId } from "./store.js";
 import type {
+  AgentActivityEvent,
   AgentHealthStatus,
   AgentName,
   BlackboardEntry,
@@ -27,6 +28,7 @@ export interface DelegateOptions {
   systemContext?: string;
   callerAgent?: string;
   onDelta?: (chunk: string) => void;
+  onEvent?: (event: AgentActivityEvent) => void;
   onDiagnostic?: (line: string) => void;
 }
 
@@ -56,6 +58,7 @@ export interface CollaborateOptions {
   callerAgent?: string;
   onTurnStart?: (info: { round: number; maxRounds: number; agent: AgentName; role: string }) => void;
   onDelta?: (agent: AgentName, chunk: string) => void;
+  onEvent?: (event: AgentActivityEvent) => void;
   onTurnComplete?: (msg: CollabMessage) => void;
 }
 
@@ -226,6 +229,26 @@ export class BridgeEngine {
     const cwd = options.cwd ? path.resolve(options.cwd) : session.cwd;
     const timeoutSeconds = options.timeoutSeconds ?? this.config.defaultTimeoutSeconds;
 
+    const turnEvents: AgentActivityEvent[] = [];
+    const emitEvent = (ev: AgentActivityEvent) => {
+      const enriched: AgentActivityEvent = {
+        ...ev,
+        sessionId: session.id,
+      };
+      turnEvents.push(enriched);
+      this.store.appendEvent(enriched);
+      options.onEvent?.(enriched);
+    };
+
+    const promptPreview = options.prompt.replace(/\s+/g, " ").trim().slice(0, 140);
+    emitEvent({
+      timestamp: new Date().toISOString(),
+      agent: session.agent,
+      sessionId: session.id,
+      kind: "start",
+      summary: `Delegating to ${session.agent}${model ? ` (${model})` : ""} [${permissionMode}] in ${cwd}: "${promptPreview}${options.prompt.length > 140 ? "…" : ""}"`,
+    });
+
     const result = await runAgent(
       {
         agent: session.agent,
@@ -239,10 +262,21 @@ export class BridgeEngine {
         systemContext: options.systemContext,
         callerAgent: options.callerAgent,
         onDelta: options.onDelta,
+        onEvent: emitEvent,
         onDiagnostic: options.onDiagnostic,
       },
       this.config,
     );
+
+    emitEvent({
+      timestamp: new Date().toISOString(),
+      agent: session.agent,
+      sessionId: session.id,
+      kind: result.ok ? "done" : "error",
+      summary: result.ok
+        ? `Finished in ${(result.durationMs / 1000).toFixed(1)}s (${turnEvents.filter((e) => e.kind === "tool_call").length} tool call(s))`
+        : `Failed after ${(result.durationMs / 1000).toFixed(1)}s: ${result.error ?? "unknown error"}`,
+    });
 
     if (result.providerSessionId) {
       session.providerSessionId = result.providerSessionId;
@@ -260,8 +294,10 @@ export class BridgeEngine {
       ok: result.ok,
       error: result.error,
       usage: result.usage,
+      events: turnEvents,
     });
 
+    result.events = turnEvents;
     this.store.saveSession(session);
     return { session, result };
   }
@@ -382,6 +418,27 @@ export class BridgeEngine {
         });
 
         const modelOverride = options.models?.[agent];
+        const turnEvents: AgentActivityEvent[] = [];
+        const emitTurnEvent = (ev: AgentActivityEvent) => {
+          const enriched: AgentActivityEvent = {
+            ...ev,
+            roomId: room.id,
+            round,
+          };
+          turnEvents.push(enriched);
+          this.store.appendEvent(enriched);
+          options.onEvent?.(enriched);
+        };
+
+        emitTurnEvent({
+          timestamp: new Date().toISOString(),
+          agent,
+          roomId: room.id,
+          round,
+          kind: "start",
+          summary: `Round ${round}/${targetMaxRounds} (${role}) started`,
+        });
+
         const result = await runAgent(
           {
             agent,
@@ -393,9 +450,21 @@ export class BridgeEngine {
             timeoutSeconds,
             callerAgent: options.callerAgent ?? "bridge-collab",
             onDelta: (chunk) => options.onDelta?.(agent, chunk),
+            onEvent: emitTurnEvent,
           },
           this.config,
         );
+
+        emitTurnEvent({
+          timestamp: new Date().toISOString(),
+          agent,
+          roomId: room.id,
+          round,
+          kind: result.ok ? "done" : "error",
+          summary: result.ok
+            ? `Round ${round} done in ${(result.durationMs / 1000).toFixed(1)}s (${turnEvents.filter((e) => e.kind === "tool_call").length} tool call(s))`
+            : `Round ${round} failed: ${result.error ?? "unknown error"}`,
+        });
 
         if (result.providerSessionId) {
           room.participantSessions[agent] = result.providerSessionId;
@@ -432,6 +501,7 @@ export class BridgeEngine {
           error: result.error,
           usage: result.usage,
           blackboardUpdates: updates.length > 0 ? updates : undefined,
+          events: turnEvents,
         };
 
         room.messages.push(msg);

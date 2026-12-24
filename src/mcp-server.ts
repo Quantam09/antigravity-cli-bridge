@@ -2,7 +2,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { BridgeEngine } from "./bridge.js";
-import { loadConfig } from "./config.js";
+import { loadConfig, normalizeAgentName } from "./config.js";
+import type { AgentActivityEvent } from "./types.js";
 
 function toTextContent(payload: unknown): { content: Array<{ type: "text"; text: string }> } {
   const text = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
@@ -11,11 +12,53 @@ function toTextContent(payload: unknown): { content: Array<{ type: "text"; text:
   };
 }
 
+function compactTrace(events: AgentActivityEvent[] | undefined, maxItems = 40) {
+  if (!events || events.length === 0) return [];
+  return events
+    .filter((e) => e.kind !== "message")
+    .slice(-maxItems)
+    .map((e) => ({
+      time: e.timestamp.slice(11, 19),
+      kind: e.kind,
+      ...(e.toolName ? { tool: e.toolName } : {}),
+      summary: e.summary,
+    }));
+}
+
+function formatTraceLines(events: AgentActivityEvent[] | undefined): string[] {
+  return compactTrace(events).map(
+    (t) => `[${t.time}] ${t.kind}${t.tool ? `(${t.tool})` : ""}: ${t.summary}`,
+  );
+}
+
 export function createBridgeMcpServer(engine: BridgeEngine): McpServer {
-  const server = new McpServer({
-    name: "antigravity-cli-bridge",
-    version: "0.1.0",
-  });
+  const server = new McpServer(
+    {
+      name: "antigravity-cli-bridge",
+      version: "0.1.0",
+    },
+    {
+      capabilities: {
+        logging: {},
+      },
+    },
+  );
+
+  const notifyLiveEvent = (ev: AgentActivityEvent) => {
+    try {
+      void server.server
+        .sendLoggingMessage({
+          level: ev.kind === "error" ? "error" : "info",
+          logger: `cli-bridge:${ev.agent}`,
+          data: `[${ev.agent}] ${ev.kind}${ev.toolName ? `(${ev.toolName})` : ""}: ${ev.summary}`,
+        })
+        .catch(() => {
+          // Client may not subscribe to logging notifications
+        });
+    } catch {
+      // Ignore notification errors on non-logging transports
+    }
+  };
 
   // 1. List available CLI agents & check health
   server.tool(
@@ -90,6 +133,7 @@ export function createBridgeMcpServer(engine: BridgeEngine): McpServer {
           timeoutSeconds: args.timeoutSeconds,
           systemContext: args.systemContext,
           callerAgent: args.callerAgent,
+          onEvent: notifyLiveEvent,
         });
 
         return {
@@ -102,6 +146,10 @@ export function createBridgeMcpServer(engine: BridgeEngine): McpServer {
             turnCount: session.turns.length,
             durationMs: result.durationMs,
             usage: result.usage,
+            trace: compactTrace(result.events),
+            traceSummary: formatTraceLines(result.events).join("\n"),
+            liveLogPath: engine.store.getEventsLogPath(),
+            watchCommand: `agy-bridge watch --agent ${session.agent}`,
             response: result.response,
             error: result.error,
           }),
@@ -188,6 +236,7 @@ export function createBridgeMcpServer(engine: BridgeEngine): McpServer {
           timeoutSeconds: args.timeoutSeconds,
           models: args.models,
           initialBlackboard: args.initialBlackboard,
+          onEvent: notifyLiveEvent,
         });
 
         return {
@@ -199,6 +248,8 @@ export function createBridgeMcpServer(engine: BridgeEngine): McpServer {
             participants: room.participants,
             roundsCompleted: room.currentRound,
             summary: room.summary,
+            liveLogPath: engine.store.getEventsLogPath(),
+            watchCommand: "agy-bridge watch",
             blackboard: room.blackboard,
             transcript: room.messages.map((m) => ({
               round: m.round,
@@ -207,6 +258,7 @@ export function createBridgeMcpServer(engine: BridgeEngine): McpServer {
               ok: m.ok,
               signaledDone: m.signaledDone,
               durationMs: m.durationMs,
+              trace: compactTrace(m.events, 25),
               content: m.content,
             })),
           }),
@@ -269,20 +321,66 @@ export function createBridgeMcpServer(engine: BridgeEngine): McpServer {
     },
   );
 
-  // 5. Manage saved delegation sessions and collaboration rooms
+  // 5. Manage saved delegation sessions, collaboration rooms, and live behind-the-scenes traces
   server.tool(
     "bridge_sessions",
-    "List, inspect, or delete persisted bridge delegation sessions and multi-agent collaboration rooms.",
+    "List, inspect, delete, or view behind-the-scenes activity traces (tool calls, files read, reasoning) for bridge delegation sessions and collaboration rooms.",
     {
-      action: z.enum(["list", "get", "delete"]).describe("Action to perform"),
+      action: z.enum(["list", "get", "delete", "trace"]).describe("Action to perform (use 'trace' to inspect recent behind-the-scenes peer CLI activity)"),
       kind: z
         .enum(["session", "room", "all"])
         .optional()
         .describe('Target store type (default "all" for list, required for get/delete if ambiguous)'),
-      id: z.string().optional().describe("Session ID or room ID (required for get/delete)"),
+      id: z.string().optional().describe("Session ID or room ID (required for get/delete; optional for trace)"),
+      agent: z.string().optional().describe("Optional agent filter for action='trace' (e.g. 'kimi', 'codex')"),
+      limit: z.number().int().positive().max(200).optional().describe("Max events to return for action='trace' (default 40)"),
     },
     async (args) => {
       try {
+        if (args.action === "trace") {
+          if (args.id) {
+            const isRoom =
+              args.kind === "room" || (args.kind !== "session" && args.id.startsWith("room_"));
+            if (isRoom) {
+              const room = engine.store.getRoom(args.id);
+              if (!room) {
+                return {
+                  isError: true,
+                  ...toTextContent({ ok: false, error: `Room not found: ${args.id}` }),
+                };
+              }
+              const events = room.messages.flatMap((m) => m.events ?? []);
+              return toTextContent({
+                roomId: room.id,
+                liveLogPath: engine.store.getEventsLogPath(),
+                events,
+              });
+            }
+            const sess = engine.store.getSession(args.id);
+            if (!sess) {
+              return {
+                isError: true,
+                ...toTextContent({ ok: false, error: `Session not found: ${args.id}` }),
+              };
+            }
+            const events = sess.turns.flatMap((t) => t.events ?? []);
+            return toTextContent({
+              sessionId: sess.id,
+              agent: sess.agent,
+              liveLogPath: engine.store.getEventsLogPath(),
+              events,
+            });
+          }
+          const filter = args.agent ? normalizeAgentName(args.agent) : undefined;
+          const events = engine.store.readRecentEvents(args.limit ?? 40, filter);
+          return toTextContent({
+            liveLogPath: engine.store.getEventsLogPath(),
+            watchCommand: filter ? `agy-bridge watch --agent ${filter}` : "agy-bridge watch",
+            count: events.length,
+            events,
+          });
+        }
+
         if (args.action === "list") {
           const kind = args.kind ?? "all";
           const sessions =

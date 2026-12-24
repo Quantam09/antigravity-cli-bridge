@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { Command } from "commander";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { BridgeEngine } from "./bridge.js";
 import { loadConfig, normalizeAgentName } from "./config.js";
 import { startMcpStdioServer } from "./mcp-server.js";
 import { buildSetupGuides, writeJsonMcpConfig } from "./setup-guides.js";
-import type { CollabMode, PermissionMode } from "./types.js";
+import type { AgentActivityEvent, CollabMode, PermissionMode } from "./types.js";
 
 const COLORS = {
   reset: "\x1b[0m",
@@ -30,6 +31,26 @@ const AGENT_COLOR_MAP: Record<string, string> = {
 function colorAgent(agent: string): string {
   const c = AGENT_COLOR_MAP[agent] ?? COLORS.blue;
   return `${COLORS.bold}${c}${agent}${COLORS.reset}`;
+}
+
+function formatActivityLine(ev: AgentActivityEvent): string {
+  const hhmmss = ev.timestamp ? ev.timestamp.slice(11, 19) : "--:--:--";
+  const badges: Record<AgentActivityEvent["kind"], string> = {
+    start: `${COLORS.cyan}▶ START${COLORS.reset}`,
+    thinking: `${COLORS.magenta}💭 THINK${COLORS.reset}`,
+    tool_call: `${COLORS.yellow}🔧 TOOL ${COLORS.reset}`,
+    tool_result: `${COLORS.dim}↳ RESULT${COLORS.reset}`,
+    message: `${COLORS.blue}💬 REPLY${COLORS.reset}`,
+    meta: `${COLORS.dim}• META  ${COLORS.reset}`,
+    error: `${COLORS.red}✖ ERROR ${COLORS.reset}`,
+    done: `${COLORS.green}✓ DONE  ${COLORS.reset}`,
+  };
+  const scope = ev.roomId
+    ? `${COLORS.dim}[${ev.roomId}${ev.round ? ` r${ev.round}` : ""}]${COLORS.reset} `
+    : ev.sessionId
+      ? `${COLORS.dim}[${ev.sessionId}]${COLORS.reset} `
+      : "";
+  return `${COLORS.dim}${hhmmss}${COLORS.reset} ${colorAgent(ev.agent)} ${scope}${badges[ev.kind]}  ${ev.summary}`;
 }
 
 function resolveDistCliPath(): string {
@@ -69,6 +90,7 @@ program
   .option("--read-only", "Run in read-only / plan mode instead of default workspace-write")
   .option("-t, --timeout <seconds>", "Timeout in seconds", (v) => Number(v))
   .option("--context <text>", "Extra system context prepended to the prompt")
+  .option("--quiet", "Hide live behind-the-scenes tool/thinking events on stderr")
   .option("--json", "Emit machine-readable JSON output")
   .action(
     async (
@@ -82,6 +104,7 @@ program
         readOnly?: boolean;
         timeout?: number;
         context?: string;
+        quiet?: boolean;
         json?: boolean;
       },
     ) => {
@@ -93,6 +116,7 @@ program
         : config.defaultPermissionMode;
 
       let streamedAny = false;
+      let streamedEndsWithNewline = true;
       const { session, result } = await engine.delegate({
         agent,
         prompt,
@@ -103,10 +127,22 @@ program
         permissionMode,
         timeoutSeconds: opts.timeout,
         systemContext: opts.context,
+        onEvent:
+          opts.json || opts.quiet
+            ? undefined
+            : (ev) => {
+                if (ev.kind === "message" || ev.kind === "start" || ev.kind === "done") return;
+                if (streamedAny && !streamedEndsWithNewline) {
+                  process.stdout.write("\n");
+                  streamedEndsWithNewline = true;
+                }
+                process.stderr.write(`${formatActivityLine(ev)}\n`);
+              },
         onDelta: opts.json
           ? undefined
           : (chunk) => {
               streamedAny = true;
+              streamedEndsWithNewline = chunk.endsWith("\n");
               process.stdout.write(chunk);
             },
       });
@@ -121,6 +157,7 @@ program
               providerSessionId: session.providerSessionId,
               durationMs: result.durationMs,
               usage: result.usage,
+              events: result.events,
               response: result.response,
               error: result.error,
             },
@@ -165,6 +202,7 @@ program
   .option("-C, --cwd <dir>", "Shared workspace directory", process.cwd())
   .option("--read-only", "Run participants in read-only mode instead of default write access")
   .option("-t, --timeout <seconds>", "Per-turn timeout in seconds", (v) => Number(v))
+  .option("--quiet", "Hide live behind-the-scenes tool/thinking events on stderr")
   .option("--json", "Emit machine-readable JSON output")
   .action(
     async (
@@ -178,6 +216,7 @@ program
         cwd: string;
         readOnly?: boolean;
         timeout?: number;
+        quiet?: boolean;
         json?: boolean;
       },
     ) => {
@@ -223,6 +262,13 @@ program
                 )} ${COLORS.dim}(${role})${COLORS.reset} ===\n`,
               );
             },
+        onEvent:
+          opts.json || opts.quiet
+            ? undefined
+            : (ev) => {
+                if (ev.kind === "message" || ev.kind === "start" || ev.kind === "done") return;
+                process.stderr.write(`  ${formatActivityLine(ev)}\n`);
+              },
         onTurnComplete: opts.json
           ? undefined
           : (msg) => {
@@ -396,6 +442,134 @@ program
         `${r.id}  [${r.status}]  ${r.participants.join(" <-> ")}  rounds=${r.currentRound}  topic=${r.topic.slice(0, 60)}\n`,
       );
     }
+  });
+
+// --- trace ---
+program
+  .command("trace")
+  .description("Show behind-the-scenes tool calls, file reads, and thinking steps from recent bridge runs")
+  .argument("[id]", "Optional session ID (sess_*) or room ID (room_*)")
+  .option("-a, --agent <agent>", "Filter by agent (kimi, codex, antigravity, claude)")
+  .option("-n, --limit <n>", "Number of recent events to show", (v) => Number(v), 35)
+  .option("--json", "Emit JSON output")
+  .action((id: string | undefined, opts: { agent?: string; limit: number; json?: boolean }) => {
+    const engine = new BridgeEngine(loadConfig());
+    let events: AgentActivityEvent[] = [];
+
+    if (id) {
+      if (id.startsWith("room_")) {
+        const room = engine.store.getRoom(id);
+        if (!room) {
+          process.stderr.write(`Room not found: ${id}\n`);
+          process.exitCode = 1;
+          return;
+        }
+        events = room.messages.flatMap((m) => m.events ?? []);
+      } else {
+        const sess = engine.store.getSession(id);
+        if (!sess) {
+          process.stderr.write(`Session not found: ${id}\n`);
+          process.exitCode = 1;
+          return;
+        }
+        events = sess.turns.flatMap((t) => t.events ?? []);
+      }
+    } else {
+      const filter = opts.agent ? normalizeAgentName(opts.agent) : undefined;
+      events = engine.store.readRecentEvents(opts.limit, filter);
+    }
+
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(events, null, 2) + "\n");
+      return;
+    }
+
+    if (events.length === 0) {
+      process.stdout.write(
+        `No behind-the-scenes events logged yet (${engine.store.getEventsLogPath()}).\n`,
+      );
+      return;
+    }
+
+    for (const ev of events) {
+      process.stdout.write(`${formatActivityLine(ev)}\n`);
+    }
+  });
+
+// --- watch ---
+program
+  .command("watch")
+  .alias("tail")
+  .alias("logs")
+  .description("Live-stream behind-the-scenes peer CLI activity (tool calls, reads, thinking, replies) in real time")
+  .option("-a, --agent <agent>", "Filter live stream to one agent (e.g. kimi or codex)")
+  .option("-n, --history <n>", "Number of previous events to show on startup", (v) => Number(v), 25)
+  .option("--json", "Emit raw JSONL events")
+  .action((opts: { agent?: string; history: number; json?: boolean }) => {
+    const engine = new BridgeEngine(loadConfig());
+    const logPath = engine.store.getEventsLogPath();
+    const filter = opts.agent ? normalizeAgentName(opts.agent) : undefined;
+
+    if (!opts.json) {
+      process.stdout.write(
+        `${COLORS.bold}Antigravity CLI Bridge — Live Behind-the-Scenes Watch${COLORS.reset}\n`,
+      );
+      process.stdout.write(
+        `${COLORS.dim}Watching: ${logPath}${filter ? ` (filter: ${filter})` : ""} · Ctrl+C to exit${COLORS.reset}\n\n`,
+      );
+    }
+
+    const printEvent = (ev: AgentActivityEvent) => {
+      if (filter && ev.agent !== filter) return;
+      if (opts.json) {
+        process.stdout.write(JSON.stringify(ev) + "\n");
+      } else {
+        process.stdout.write(`${formatActivityLine(ev)}\n`);
+      }
+    };
+
+    const initial = engine.store.readRecentEvents(opts.history, filter);
+    for (const ev of initial) {
+      printEvent(ev);
+    }
+
+    let offset = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
+    let partial = "";
+
+    const pollNewBytes = () => {
+      if (!fs.existsSync(logPath)) return;
+      const stat = fs.statSync(logPath);
+      if (stat.size < offset) {
+        offset = 0;
+        partial = "";
+      }
+      if (stat.size === offset) return;
+      const fd = fs.openSync(logPath, "r");
+      try {
+        const buf = Buffer.alloc(stat.size - offset);
+        fs.readSync(fd, buf, 0, buf.length, offset);
+        offset = stat.size;
+        partial += buf.toString("utf8");
+        const lines = partial.split(/\r?\n/);
+        partial = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          try {
+            printEvent(JSON.parse(line) as AgentActivityEvent);
+          } catch {
+            // ignore partial/corrupt line
+          }
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    };
+
+    const timer = setInterval(pollNewBytes, 250);
+    process.on("SIGINT", () => {
+      clearInterval(timer);
+      process.exit(0);
+    });
   });
 
 // --- doctor ---

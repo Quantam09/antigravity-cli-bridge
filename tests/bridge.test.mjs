@@ -22,6 +22,19 @@ let configFile;
 let binDir;
 
 function makeMockWrapper(name, kind) {
+  if (process.platform === "win32") {
+    const jsWrapperPath = path.join(binDir, `${name}-mock.mjs`);
+    const jsWrapper = `process.env.MOCK_CLI_KIND = ${JSON.stringify(kind)};\nawait import(${JSON.stringify(new URL(`file:///${mockScript.replace(/\\/g, "/")}`).href)});\n`;
+    fs.writeFileSync(jsWrapperPath, jsWrapper, "utf8");
+    const cmdPath = path.join(binDir, `${name}.cmd`);
+    const rel = path.basename(jsWrapperPath);
+    fs.writeFileSync(
+      cmdPath,
+      `@ECHO off\r\nSET dp0=%~dp0\r\n"${process.execPath}" "%dp0%\\${rel}" %*\r\n`,
+      "utf8",
+    );
+    return cmdPath;
+  }
   const wrapperPath = path.join(binDir, name);
   const script = `#!/usr/bin/env bash\nexport MOCK_CLI_KIND="${kind}"\nexec "${process.execPath}" "${mockScript}" "$@"\n`;
   fs.writeFileSync(wrapperPath, script, { mode: 0o755 });
@@ -94,9 +107,9 @@ describe("CLI Adapters & Direct Delegation", () => {
 
     for (const [alias, canonical, writeFlag, resumeFlag] of [
       ["agy", "antigravity", "--dangerously-skip-permissions", "--conversation"],
-      ["codex", "codex", "--full-auto", "resume"],
+      ["codex", "codex", "workspace-write", "resume"],
       ["claude-code", "claude", "bypassPermissions", "--resume"],
-      ["kimi", "kimi", "--yolo", "--session"],
+      ["kimi", "kimi", "stream-json", "--session"],
     ]) {
       const turn1 = await engine.delegate({
         agent: alias,
@@ -139,7 +152,7 @@ describe("CLI Adapters & Direct Delegation", () => {
     const logs = readLogs();
     assert.ok(logs.find((l) => l.kind === "codex").args.includes("read-only"));
     assert.ok(logs.find((l) => l.kind === "claude").args.includes("plan"));
-    assert.ok(logs.find((l) => l.kind === "kimi").args.includes("--plan"));
+    assert.ok(logs.find((l) => l.kind === "kimi").args.some((a) => a.includes("READ-ONLY MODE")));
     assert.ok(logs.find((l) => l.kind === "antigravity").args.includes("--sandbox"));
   });
 

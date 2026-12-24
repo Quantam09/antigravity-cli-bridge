@@ -10,6 +10,8 @@ A bidirectional **MCP server** and **standalone multi-agent orchestrator CLI** t
 - **Shared Blackboard & Consensus Detection**: Agents in a collaboration room share key-value notes via `[[BLACKBOARD:key]]...[[/BLACKBOARD]]` blocks (or the `bridge_blackboard` MCP tool) and automatically wrap up early when all peers signal `[CONSENSUS]`, `[DONE]`, or `[APPROVED]`.
 - **Full Workspace Write Access by Default**: Configured for workspace-write / auto-approve by default (`--dangerously-skip-permissions`, `--full-auto`, `--permission-mode bypassPermissions`, `--yolo`), with one-flag opt-in `--read-only` mode whenever you want safe review-only runs.
 - **Recursion Loop Guard**: Automatically tracks `AGY_BRIDGE_DEPTH` and `AGY_BRIDGE_CALL_CHAIN` so bidirectional MCP setups can never get stuck in infinite ping-pong loops.
+- **Live Behind-the-Scenes Visibility (`agy-bridge watch` / `agy-bridge trace`)**: Captures real-time peer CLI tool calls, file reads, command executions, reasoning/thinking blocks, and session metadata into `~/.agy-bridge/events.jsonl`, streams them to stderr and MCP logging notifications, and returns structured `trace` data in MCP responses.
+- **Cross-Platform Windows Support**: Native `PATHEXT` resolution, direct Node execution of npm `.cmd` shims without `cmd.exe` quoting hazards, cross-platform postbuild, and updated adapters for Codex CLI 0.163+ (`--sandbox workspace-write`) and Kimi Code CLI 2.11+.
 - **Extensible to Any Custom CLI**: Override binary paths, default models, flags, or add custom CLIs in `agy-bridge.config.json`.
 
 ---
@@ -91,9 +93,17 @@ agy-bridge collab --agents codex,kimi --mode review --rounds 3 \
 agy-bridge collab --room room_abc123 --follow-up "Now verify edge cases with tests" --rounds 2
 ```
 
-**Inspect sessions, rooms, and shared blackboards:**
+**Inspect sessions, rooms, live behind-the-scenes traces, and shared blackboards:**
 
 ```bash
+# Watch all peer CLI tool calls, reads, thinking, and replies live in real time
+agy-bridge watch
+agy-bridge watch --agent kimi
+
+# Replay behind-the-scenes steps from the latest run or a specific session/room
+agy-bridge trace
+agy-bridge trace --agent kimi
+
 agy-bridge sessions
 agy-bridge rooms
 agy-bridge blackboard room_abc123

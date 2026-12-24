@@ -48,6 +48,29 @@ export interface BridgeConfig {
   agents: Record<string, AgentProviderConfig>;
 }
 
+export type AgentActivityKind =
+  | "start"
+  | "thinking"
+  | "tool_call"
+  | "tool_result"
+  | "message"
+  | "meta"
+  | "error"
+  | "done";
+
+export interface AgentActivityEvent {
+  timestamp: string;
+  agent: AgentName;
+  sessionId?: string;
+  roomId?: string;
+  round?: number;
+  kind: AgentActivityKind;
+  toolName?: string;
+  toolCallId?: string;
+  summary: string;
+  detail?: string;
+}
+
 export interface RunAgentRequest {
   agent: AgentName;
   prompt: string;
@@ -62,6 +85,8 @@ export interface RunAgentRequest {
   systemContext?: string;
   /** Callback for real-time streamed text deltas or status lines */
   onDelta?: (chunk: string) => void;
+  /** Callback for structured behind-the-scenes activity events (tool calls, thinking, results) */
+  onEvent?: (event: AgentActivityEvent) => void;
   /** Callback for stderr diagnostic lines */
   onDiagnostic?: (line: string) => void;
   /** Current call chain metadata for recursion tracking */
@@ -79,6 +104,8 @@ export interface RunAgentResult {
   error?: string;
   stderr?: string;
   commandExecuted: string[];
+  /** Behind-the-scenes activity trace (tool calls, tool results, reasoning, meta) */
+  events?: AgentActivityEvent[];
 }
 
 export interface SessionTurn {
@@ -90,6 +117,7 @@ export interface SessionTurn {
   ok: boolean;
   error?: string;
   usage?: TokenUsage;
+  events?: AgentActivityEvent[];
 }
 
 export interface BridgeSession {
@@ -124,6 +152,7 @@ export interface CollabMessage {
   error?: string;
   usage?: TokenUsage;
   blackboardUpdates?: Array<{ key: string; value: string }>;
+  events?: AgentActivityEvent[];
 }
 
 export type CollabRoomStatus = "active" | "consensus" | "completed" | "max_rounds" | "error";

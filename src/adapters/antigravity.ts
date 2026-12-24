@@ -1,4 +1,5 @@
 import type {
+  AgentActivityEvent,
   AgentProviderConfig,
   BridgeConfig,
   RunAgentRequest,
@@ -45,10 +46,21 @@ export async function runAntigravity(
 
   let conversationId = req.providerSessionId;
   let streamedText = "";
+  const events: AgentActivityEvent[] = [];
   let finalResponse: string | undefined;
   let finalStatus: string | undefined;
   let finalError: string | undefined;
   let usage: TokenUsage | undefined;
+
+  const emit = (partial: Omit<AgentActivityEvent, "timestamp" | "agent">) => {
+    const ev: AgentActivityEvent = {
+      timestamp: new Date().toISOString(),
+      agent: req.agent,
+      ...partial,
+    };
+    events.push(ev);
+    req.onEvent?.(ev);
+  };
 
   const out = await spawnCli({
     command: provider.command,
@@ -75,6 +87,14 @@ export async function runAntigravity(
         if (step.step_type === "agent_response" && typeof step.text_delta === "string") {
           streamedText += step.text_delta;
           req.onDelta?.(step.text_delta);
+        } else if (typeof step.step_type === "string" && step.step_type !== "agent_response") {
+          const summary =
+            typeof step.summary === "string"
+              ? step.summary
+              : typeof step.tool_name === "string"
+                ? step.tool_name
+                : step.step_type;
+          emit({ kind: "tool_call", toolName: String(step.tool_name ?? step.step_type), summary });
         }
       } else if (obj.event === "result" && obj.result && typeof obj.result === "object") {
         const res = obj.result as Record<string, unknown>;
@@ -137,5 +157,6 @@ export async function runAntigravity(
     error,
     stderr: out.stderr.trim() || undefined,
     commandExecuted: [provider.command, ...args],
+    events,
   };
 }

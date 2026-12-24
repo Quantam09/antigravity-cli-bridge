@@ -28,7 +28,7 @@ export function buildSetupGuides(distCliPath: string): SetupGuide[] {
     {
       agent: "antigravity",
       title: "Antigravity CLI (agy)",
-      configPath: path.join(os.homedir(), ".gemini", "antigravity-cli", "settings.json"),
+      configPath: path.join(os.homedir(), ".gemini", "config", "mcp_config.json"),
       snippet: JSON.stringify(
         {
           mcpServers: {
@@ -42,7 +42,7 @@ export function buildSetupGuides(distCliPath: string): SetupGuide[] {
         2,
       ),
       notes:
-        "Add under mcpServers in ~/.gemini/antigravity-cli/settings.json (or configure via /mcp inside agy).",
+        `Add under mcpServers in ~/.gemini/config/mcp_config.json, or run: agy mcp add cli-bridge "${command}" ${args.map((a) => `"${a}"`).join(" ")}`,
     },
     {
       agent: "claude",
@@ -74,7 +74,6 @@ export function buildSetupGuides(distCliPath: string): SetupGuide[] {
     {
       agent: "kimi",
       title: "Kimi Code CLI (kimi)",
-      cliCommand: `kimi mcp add cli-bridge -- ${command} ${args.join(" ")}`,
       configPath: path.join(os.homedir(), ".kimi-code", "mcp.json"),
       snippet: JSON.stringify(
         {
@@ -88,7 +87,7 @@ export function buildSetupGuides(distCliPath: string): SetupGuide[] {
         null,
         2,
       ),
-      notes: "Run kimi mcp add above, or add to ~/.kimi-code/mcp.json (or project .kimi-code/mcp.json).",
+      notes: "Add to ~/.kimi-code/mcp.json (or project .kimi-code/mcp.json), or configure via /mcp-config inside kimi.",
     },
   ];
 }

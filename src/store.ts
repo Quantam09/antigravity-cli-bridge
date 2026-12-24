@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { BridgeSession, CollabRoom } from "./types.js";
+import type { AgentActivityEvent, BridgeSession, CollabRoom } from "./types.js";
 
 function sanitizeId(id: string): string {
   const cleaned = id.trim();
@@ -26,16 +26,53 @@ function atomicWriteJson(filePath: string, data: unknown): void {
 export class BridgeStore {
   private readonly sessionsDir: string;
   private readonly roomsDir: string;
+  private readonly eventsLogPath: string;
 
   constructor(private readonly dataDir: string) {
     this.sessionsDir = path.join(dataDir, "sessions");
     this.roomsDir = path.join(dataDir, "rooms");
+    this.eventsLogPath = path.join(dataDir, "events.jsonl");
     fs.mkdirSync(this.sessionsDir, { recursive: true });
     fs.mkdirSync(this.roomsDir, { recursive: true });
   }
 
   getDataDir(): string {
     return this.dataDir;
+  }
+
+  getEventsLogPath(): string {
+    return this.eventsLogPath;
+  }
+
+  appendEvent(event: AgentActivityEvent): void {
+    try {
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      fs.appendFileSync(this.eventsLogPath, JSON.stringify(event) + "\n", "utf8");
+    } catch {
+      // Non-fatal live log write error
+    }
+  }
+
+  readRecentEvents(limit = 50, agentFilter?: string): AgentActivityEvent[] {
+    if (!fs.existsSync(this.eventsLogPath)) return [];
+    try {
+      const raw = fs.readFileSync(this.eventsLogPath, "utf8");
+      const lines = raw.split(/\r?\n/).filter(Boolean);
+      const parsed: AgentActivityEvent[] = [];
+      for (const line of lines) {
+        try {
+          const ev = JSON.parse(line) as AgentActivityEvent;
+          if (!agentFilter || ev.agent === agentFilter) {
+            parsed.push(ev);
+          }
+        } catch {
+          // ignore malformed line
+        }
+      }
+      return limit > 0 ? parsed.slice(-limit) : parsed;
+    } catch {
+      return [];
+    }
   }
 
   // --- Delegation Sessions ---

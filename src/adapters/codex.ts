@@ -1,4 +1,5 @@
 import type {
+  AgentActivityEvent,
   AgentProviderConfig,
   BridgeConfig,
   RunAgentRequest,
@@ -22,7 +23,7 @@ export async function runCodex(
   const args: string[] = ["exec", "--json", "--skip-git-repo-check", "-C", req.cwd];
 
   if (req.permissionMode === "write") {
-    args.push("--full-auto");
+    args.push("--sandbox", "workspace-write");
   } else {
     args.push("--sandbox", "read-only");
   }
@@ -44,8 +45,19 @@ export async function runCodex(
 
   let threadId = req.providerSessionId;
   const messages: string[] = [];
+  const events: AgentActivityEvent[] = [];
   let errorMsg: string | undefined;
   let usage: TokenUsage | undefined;
+
+  const emit = (partial: Omit<AgentActivityEvent, "timestamp" | "agent">) => {
+    const ev: AgentActivityEvent = {
+      timestamp: new Date().toISOString(),
+      agent: req.agent,
+      ...partial,
+    };
+    events.push(ev);
+    req.onEvent?.(ev);
+  };
 
   const out = await spawnCli({
     command: provider.command,
@@ -65,8 +77,23 @@ export async function runCodex(
       if (eventType === "thread.started") {
         if (typeof obj.thread_id === "string" && obj.thread_id) {
           threadId = obj.thread_id;
+          emit({ kind: "meta", summary: `Codex thread ${threadId}` });
         } else if (typeof obj.session_id === "string" && obj.session_id) {
           threadId = obj.session_id;
+          emit({ kind: "meta", summary: `Codex session ${threadId}` });
+        }
+      } else if (eventType === "item.started" && obj.item && typeof obj.item === "object") {
+        const item = obj.item as Record<string, unknown>;
+        const itemType = typeof item.type === "string" ? item.type : "";
+        if (itemType === "command_execution" && typeof item.command === "string") {
+          emit({
+            kind: "tool_call",
+            toolName: "Shell",
+            summary: `Shell(${item.command.slice(0, 120)})`,
+          });
+        } else if (itemType === "mcp_tool_call") {
+          const toolName = typeof item.tool === "string" ? item.tool : "mcp_tool";
+          emit({ kind: "tool_call", toolName, summary: `${toolName}()` });
         }
       } else if (eventType === "item.completed" && obj.item && typeof obj.item === "object") {
         const item = obj.item as Record<string, unknown>;
@@ -79,7 +106,19 @@ export async function runCodex(
           if (text) {
             messages.push(text);
             req.onDelta?.(text);
+            emit({ kind: "message", summary: text.replace(/\s+/g, " ").trim().slice(0, 180) });
           }
+        } else if (itemType === "reasoning") {
+          const text = typeof item.text === "string" ? item.text : extractTextContent(item.content);
+          if (text) {
+            emit({ kind: "thinking", summary: text.replace(/\s+/g, " ").trim().slice(0, 180) });
+          }
+        } else if (itemType === "command_execution") {
+          const cmd = typeof item.command === "string" ? item.command.slice(0, 80) : "command";
+          const code = typeof item.exit_code === "number" ? `exit ${item.exit_code}` : "done";
+          emit({ kind: "tool_result", toolName: "Shell", summary: `Shell(${cmd}) -> ${code}` });
+        } else if (itemType === "file_change") {
+          emit({ kind: "tool_result", toolName: "FileChange", summary: "Applied workspace file edit" });
         }
       } else if (eventType === "turn.completed" && obj.usage && typeof obj.usage === "object") {
         const u = obj.usage as Record<string, unknown>;
@@ -130,5 +169,6 @@ export async function runCodex(
     error,
     stderr: out.stderr.trim() || undefined,
     commandExecuted: [provider.command, ...args],
+    events,
   };
 }

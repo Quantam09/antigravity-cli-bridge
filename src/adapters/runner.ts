@@ -70,6 +70,8 @@ export async function spawnCli(options: SpawnCliOptions): Promise<SpawnCliOutput
     AGY_BRIDGE_CALL_CHAIN: nextChain.join("->"),
   };
 
+  const resolvedTarget = resolveSpawnTarget(options.command, options.args);
+
   return new Promise<SpawnCliOutput>((resolve) => {
     let stdout = "";
     let stderr = "";
@@ -78,10 +80,12 @@ export async function spawnCli(options: SpawnCliOptions): Promise<SpawnCliOutput
     let timedOut = false;
     let settled = false;
 
-    const child = spawn(options.command, options.args, {
+    const child = spawn(resolvedTarget.command, resolvedTarget.args, {
       cwd: options.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      windowsVerbatimArguments: resolvedTarget.windowsVerbatimArguments,
     });
 
     const killTimer =
@@ -160,25 +164,107 @@ export async function spawnCli(options: SpawnCliOptions): Promise<SpawnCliOutput
   });
 }
 
-export function resolveExecutable(command: string): string | undefined {
-  if (command.includes(path.sep) || command.startsWith(".")) {
-    const resolved = path.resolve(command);
-    try {
-      fs.accessSync(resolved, fs.constants.X_OK);
-      return resolved;
-    } catch {
-      return undefined;
+interface ResolvedSpawnTarget {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+}
+
+function getWindowsExtensions(): string[] {
+  const preferred = [".exe", ".com", ".cmd", ".bat"];
+  const raw = (process.env.PATHEXT || ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map((ext) => ext.trim().toLowerCase())
+    .filter(Boolean);
+  const seen = new Set<string>(preferred);
+  const ordered = [...preferred];
+  for (const ext of raw) {
+    if (!seen.has(ext) && ext !== ".ps1") {
+      seen.add(ext);
+      ordered.push(ext);
     }
   }
+  return ordered;
+}
+
+function isRunnableFile(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath);
+    if (!stat.isFile()) return false;
+    if (process.platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function quoteCmdArg(arg: string): string {
+  if (!/[\s"&|<>^()%!]/.test(arg)) return arg;
+  return `"${arg.replace(/"/g, '""')}"`;
+}
+
+function tryResolveNpmCmdShim(cmdPath: string): string | undefined {
+  try {
+    const content = fs.readFileSync(cmdPath, "utf8");
+    const match =
+      content.match(/"%(?:dp0|~dp0)%\\?([^"]+\.(?:[cm]?js))"\s+%\*/i) ??
+      content.match(/%(?:dp0|~dp0)%\\?([^\s"]+\.(?:[cm]?js))\s+%\*/i);
+    if (!match) return undefined;
+    const relScript = match[1].replace(/^\\+/, "");
+    const candidate = path.resolve(path.dirname(cmdPath), relScript);
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return candidate;
+    }
+  } catch {
+    // ignore shim parse errors and fall back to cmd.exe
+  }
+  return undefined;
+}
+
+function resolveSpawnTarget(command: string, args: string[]): ResolvedSpawnTarget {
+  const resolved = resolveExecutable(command) ?? command;
+  if (process.platform === "win32" && /\.(?:cmd|bat)$/i.test(resolved)) {
+    const jsEntry = tryResolveNpmCmdShim(resolved);
+    if (jsEntry) {
+      return {
+        command: process.execPath,
+        args: [jsEntry, ...args],
+      };
+    }
+    const comspec = process.env.COMSPEC || "cmd.exe";
+    const commandLine = [quoteCmdArg(resolved), ...args.map(quoteCmdArg)].join(" ");
+    return {
+      command: comspec,
+      args: ["/d", "/s", "/c", `"${commandLine}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { command: resolved, args };
+}
+
+export function resolveExecutable(command: string): string | undefined {
+  const isWin = process.platform === "win32";
+  const hasPathSep =
+    command.includes(path.sep) || (isWin && command.includes("/")) || command.startsWith(".");
+  const exts = isWin ? (path.extname(command) ? [""] : getWindowsExtensions()) : [""];
+
+  if (hasPathSep) {
+    const base = path.resolve(command);
+    for (const ext of exts) {
+      const candidate = ext ? `${base}${ext}` : base;
+      if (isRunnableFile(candidate)) return candidate;
+    }
+    return undefined;
+  }
+
   const pathEnv = process.env.PATH || "";
   const dirs = pathEnv.split(path.delimiter).filter(Boolean);
   for (const dir of dirs) {
-    const candidate = path.join(dir, command);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return candidate;
-    } catch {
-      // continue
+    for (const ext of exts) {
+      const candidate = path.join(dir, ext ? `${command}${ext}` : command);
+      if (isRunnableFile(candidate)) return candidate;
     }
   }
   return undefined;
