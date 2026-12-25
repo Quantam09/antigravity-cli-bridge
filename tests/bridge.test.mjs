@@ -162,12 +162,66 @@ describe("CLI Adapters & Direct Delegation", () => {
     process.env.AGY_BRIDGE_CALL_CHAIN = "antigravity->claude->codex";
     const engine = new BridgeEngine(loadConfig(tmpDir));
 
-    const out = await engine.delegate({ agent: "kimi", prompt: "Ping", cwd: tmpDir });
+    const out = await engine.delegate({ agent: "kimi", prompt: "Ping", cwd: tmpDir, newSession: true });
     assert.equal(out.result.ok, false);
     assert.match(out.result.error, /Maximum bridge recursion depth/);
 
     delete process.env.AGY_BRIDGE_DEPTH;
     delete process.env.AGY_BRIDGE_CALL_CHAIN;
+  });
+
+  it("delivers into the live open Antigravity conversation when idle, and inline via inbox when busy mid-turn", async () => {
+    clearLogs();
+    const engine = new BridgeEngine(loadConfig(tmpDir));
+
+    // 1. Simulate idle open Left Antigravity pane
+    engine.store.setLivePeer("antigravity", tmpDir, {
+      sessionId: "live-agy-pane-42",
+      conversationId: "live-agy-pane-42",
+      busy: false,
+      source: "hook",
+    });
+
+    const idleOut = await engine.delegate({
+      agent: "antigravity",
+      callerAgent: "kimi",
+      prompt: "Hey Antigravity from Kimi while idle",
+      cwd: tmpDir,
+    });
+    assert.equal(idleOut.result.ok, true);
+    assert.equal(idleOut.session.providerSessionId, "live-agy-pane-42");
+    const agyLogs = readLogs().filter((l) => l.kind === "antigravity");
+    assert.equal(agyLogs.length, 1);
+    assert.ok(agyLogs[0].args.includes("--conversation"));
+    assert.ok(agyLogs[0].args.includes("live-agy-pane-42"));
+
+    // 2. Simulate busy mid-turn Left Antigravity pane (waiting on Kimi MCP call)
+    clearLogs();
+    engine.store.setLivePeer("antigravity", tmpDir, {
+      sessionId: "live-agy-pane-42",
+      conversationId: "live-agy-pane-42",
+      busy: true,
+      source: "hook",
+    });
+
+    const busyOut = await engine.delegate({
+      agent: "antigravity",
+      callerAgent: "kimi",
+      prompt: "Hi back from Kimi mid-turn!",
+      cwd: tmpDir,
+    });
+    assert.equal(busyOut.result.ok, true);
+    assert.match(busyOut.result.response, /active Antigravity session \(live-agy-pane-42\)/);
+    // Should NOT spawn a separate orphan agy process
+    assert.equal(readLogs().filter((l) => l.kind === "antigravity").length, 0);
+    const inboxFile = path.join(dataDir, "inbox", "live-agy-pane-42.jsonl");
+    assert.ok(fs.existsSync(inboxFile), "inbox file should be created for active conversation");
+    const inboxContent = fs.readFileSync(inboxFile, "utf8");
+    assert.match(inboxContent, /Hi back from Kimi mid-turn!/);
+
+    // Clean up live peer record so subsequent tests start clean
+    fs.rmSync(path.join(dataDir, "live-peers.json"), { force: true });
+    fs.rmSync(inboxFile, { force: true });
   });
 });
 

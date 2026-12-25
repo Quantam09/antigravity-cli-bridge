@@ -92,6 +92,10 @@ export function createBridgeMcpServer(engine: BridgeEngine): McpServer {
         .string()
         .optional()
         .describe("Existing bridge session ID returned by an earlier call to continue the same CLI conversation"),
+      newSession: z
+        .boolean()
+        .optional()
+        .describe("Set true to force a brand-new separate CLI session instead of delivering into the user's open live pane session"),
       cwd: z
         .string()
         .optional()
@@ -126,6 +130,7 @@ export function createBridgeMcpServer(engine: BridgeEngine): McpServer {
           agent: args.agent,
           prompt: args.prompt,
           sessionId: args.sessionId,
+          newSession: args.newSession,
           cwd: args.cwd,
           model: args.model,
           effort: args.effort,

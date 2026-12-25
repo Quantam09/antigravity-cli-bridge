@@ -1,7 +1,27 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { AgentActivityEvent, BridgeSession, CollabRoom } from "./types.js";
+
+export interface LivePeerRecord {
+  sessionId: string;
+  conversationId?: string;
+  cwd: string;
+  busy?: boolean;
+  updatedAt: string;
+  source?: string;
+}
+
+interface LivePeersFile {
+  byCwd: Record<string, Record<string, LivePeerRecord>>;
+  latest: Record<string, LivePeerRecord>;
+}
+
+function normCwdKey(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
 
 function sanitizeId(id: string): string {
   const cleaned = id.trim();
@@ -26,12 +46,16 @@ function atomicWriteJson(filePath: string, data: unknown): void {
 export class BridgeStore {
   private readonly sessionsDir: string;
   private readonly roomsDir: string;
+  private readonly inboxDir: string;
   private readonly eventsLogPath: string;
+  private readonly livePeersPath: string;
 
   constructor(private readonly dataDir: string) {
     this.sessionsDir = path.join(dataDir, "sessions");
     this.roomsDir = path.join(dataDir, "rooms");
+    this.inboxDir = path.join(dataDir, "inbox");
     this.eventsLogPath = path.join(dataDir, "events.jsonl");
+    this.livePeersPath = path.join(dataDir, "live-peers.json");
     fs.mkdirSync(this.sessionsDir, { recursive: true });
     fs.mkdirSync(this.roomsDir, { recursive: true });
   }
@@ -42,6 +66,122 @@ export class BridgeStore {
 
   getEventsLogPath(): string {
     return this.eventsLogPath;
+  }
+
+  private readLivePeersFile(): LivePeersFile {
+    if (!fs.existsSync(this.livePeersPath)) {
+      return { byCwd: {}, latest: {} };
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.livePeersPath, "utf8")) as Partial<LivePeersFile>;
+      return {
+        byCwd: parsed.byCwd && typeof parsed.byCwd === "object" ? parsed.byCwd : {},
+        latest: parsed.latest && typeof parsed.latest === "object" ? parsed.latest : {},
+      };
+    } catch {
+      return { byCwd: {}, latest: {} };
+    }
+  }
+
+  private findLatestKimiSessionForCwd(cwd: string): LivePeerRecord | undefined {
+    const indexPath = path.join(os.homedir(), ".kimi-code", "session_index.jsonl");
+    if (!fs.existsSync(indexPath)) return undefined;
+    try {
+      const targetKey = normCwdKey(cwd);
+      const lines = fs.readFileSync(indexPath, "utf8").split(/\r?\n/).filter(Boolean);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        try {
+          const item = JSON.parse(lines[i]) as Record<string, unknown>;
+          const workDir = typeof item.workDir === "string" ? item.workDir : "";
+          const sessionId = typeof item.sessionId === "string" ? item.sessionId : "";
+          if (workDir && sessionId && normCwdKey(workDir) === targetKey) {
+            return {
+              sessionId,
+              cwd: path.resolve(workDir),
+              updatedAt: new Date().toISOString(),
+              source: "kimi-session-index",
+            };
+          }
+        } catch {
+          // ignore bad line
+        }
+      }
+    } catch {
+      // ignore read errors
+    }
+    return undefined;
+  }
+
+  getLivePeer(agent: string, cwd: string): LivePeerRecord | undefined {
+    const data = this.readLivePeersFile();
+    const cwdKey = normCwdKey(cwd);
+    const maxAgeMs = 12 * 60 * 60 * 1000;
+    const busyTimeoutMs = 10 * 60 * 1000;
+    const now = Date.now();
+
+    const normalizeRecord = (rec: LivePeerRecord | undefined): LivePeerRecord | undefined => {
+      if (!rec || !rec.sessionId) return undefined;
+      const age = now - Date.parse(rec.updatedAt || "");
+      if (Number.isFinite(age) && age > maxAgeMs) return undefined;
+      const effectiveBusy = Boolean(rec.busy) && (!Number.isFinite(age) || age < busyTimeoutMs);
+      return { ...rec, busy: effectiveBusy };
+    };
+
+    const exact = normalizeRecord(data.byCwd[cwdKey]?.[agent]);
+    if (exact) return exact;
+
+    if (agent === "kimi") {
+      const fromIndex = this.findLatestKimiSessionForCwd(cwd);
+      if (fromIndex) return fromIndex;
+    }
+
+    // For antigravity, fall back to the latest active interactive pane if cwd matches or is a subdirectory
+    const latest = normalizeRecord(data.latest[agent]);
+    if (latest && agent === "antigravity") {
+      const latestKey = normCwdKey(latest.cwd || "");
+      if (!latestKey || latestKey === cwdKey || cwdKey.startsWith(latestKey + path.sep)) {
+        return latest;
+      }
+    }
+
+    return undefined;
+  }
+
+  setLivePeer(agent: string, cwd: string, record: Omit<LivePeerRecord, "cwd" | "updatedAt">): void {
+    try {
+      const data = this.readLivePeersFile();
+      const cwdKey = normCwdKey(cwd);
+      const entry: LivePeerRecord = {
+        ...record,
+        cwd: path.resolve(cwd),
+        updatedAt: new Date().toISOString(),
+      };
+      data.byCwd[cwdKey] = {
+        ...(data.byCwd[cwdKey] ?? {}),
+        [agent]: entry,
+      };
+      data.latest[agent] = entry;
+      atomicWriteJson(this.livePeersPath, data);
+    } catch {
+      // Non-fatal live peer write error
+    }
+  }
+
+  enqueueInboxMessage(
+    conversationId: string,
+    payload: { from: string; prompt: string; sessionId?: string },
+  ): string {
+    const safeId = sanitizeId(conversationId);
+    fs.mkdirSync(this.inboxDir, { recursive: true });
+    const filePath = path.join(this.inboxDir, `${safeId}.jsonl`);
+    const entry = {
+      timestamp: new Date().toISOString(),
+      from: payload.from,
+      prompt: payload.prompt,
+      sessionId: payload.sessionId,
+    };
+    fs.appendFileSync(filePath, JSON.stringify(entry) + "\n", "utf8");
+    return filePath;
   }
 
   appendEvent(event: AgentActivityEvent): void {

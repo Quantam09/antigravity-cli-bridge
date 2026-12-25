@@ -86,6 +86,7 @@ program
   .argument("<agent>", "Target CLI: antigravity (agy), codex, claude, kimi, or custom")
   .argument("<prompt...>", "Prompt text to send")
   .option("-s, --session <id>", "Resume an existing bridge session ID")
+  .option("--new-session", "Start a brand-new separate session instead of attaching to the live open pane")
   .option("-m, --model <model>", "Model override for the target CLI")
   .option("--effort <level>", "Reasoning effort (for Antigravity CLI)")
   .option("-C, --cwd <dir>", "Working directory", process.cwd())
@@ -100,6 +101,7 @@ program
       promptParts: string[],
       opts: {
         session?: string;
+        newSession?: boolean;
         model?: string;
         effort?: string;
         cwd: string;
@@ -123,6 +125,7 @@ program
         agent,
         prompt,
         sessionId: opts.session,
+        newSession: opts.newSession,
         cwd: opts.cwd,
         model: opts.model,
         effort: opts.effort,
@@ -635,14 +638,16 @@ program
 // --- split ---
 program
   .command("split")
-  .description("Open side-by-side native interactive CLI panes (e.g. agy | kimi) in Windows Terminal")
+  .description("Open side-by-side native interactive CLI panes (e.g. agy | kimi) in Windows Terminal with shared live session sync")
   .option("-a, --agents <list>", "Comma-separated peer CLIs to open side-by-side", "antigravity,kimi")
   .option("-C, --cwd <dir>", "Shared working directory for all panes", process.cwd())
   .option("--with-watch", "Add a bottom live agy-bridge watch pane")
+  .option("--fresh", "Start fresh sessions instead of continuing the latest workspace session in Kimi")
   .option("--dry-run", "Print the launch command without spawning")
   .action(
-    (opts: { agents: string; cwd: string; withWatch?: boolean; dryRun?: boolean }) => {
+    (opts: { agents: string; cwd: string; withWatch?: boolean; fresh?: boolean; dryRun?: boolean }) => {
       const config = loadConfig(opts.cwd);
+      const engine = new BridgeEngine(config);
       const cwd = path.resolve(opts.cwd);
       const list = opts.agents
         .split(",")
@@ -668,14 +673,38 @@ program
         return;
       }
 
+      const hasAgy = list.includes("antigravity");
+      const liveKimi = !opts.fresh ? engine.store.getLivePeer("kimi", cwd) : undefined;
+
+      // Ensure the shared Antigravity CLI server is running so external --conversation
+      // messages from Kimi stream LIVE into the open Left Antigravity pane!
+      if (hasAgy && !opts.dryRun) {
+        try {
+          const agyCmd = config.agents.antigravity?.command ?? "agy";
+          const srv = spawn(agyCmd, ["server", "start"], {
+            cwd,
+            detached: true,
+            stdio: "ignore",
+            windowsHide: true,
+          });
+          srv.unref();
+        } catch {
+          // Non-fatal if agy server start is unavailable
+        }
+      }
+
       const wtArgs: string[] = [];
       list.forEach((agent, idx) => {
-        const cmd = config.agents[agent]?.command ?? agent;
+        const baseCmd = config.agents[agent]?.command ?? agent;
+        let launchCmd = baseCmd;
+        if (agent === "kimi" && liveKimi?.sessionId) {
+          launchCmd = `${baseCmd} --session ${liveKimi.sessionId}`;
+        }
         const title = agent.charAt(0).toUpperCase() + agent.slice(1);
         if (idx === 0) {
-          wtArgs.push("-d", cwd, "--title", title, "powershell", "-NoExit", "-Command", cmd);
+          wtArgs.push("-d", cwd, "--title", title, "powershell", "-NoExit", "-Command", launchCmd);
         } else {
-          wtArgs.push(";", "split-pane", "-V", "-d", cwd, "--title", title, "powershell", "-NoExit", "-Command", cmd);
+          wtArgs.push(";", "split-pane", "-V", "-d", cwd, "--title", title, "powershell", "-NoExit", "-Command", launchCmd);
         }
       });
 
@@ -713,7 +742,8 @@ program
       });
       child.unref();
       process.stdout.write(
-        `Opened Windows Terminal parallel panes (${list.join(" | ")}${opts.withWatch ? " + watch" : ""}) in ${cwd}\n`,
+        `Opened Windows Terminal parallel panes (${list.join(" | ")}${opts.withWatch ? " + watch" : ""}) in ${cwd}\n` +
+          (hasAgy ? `Shared agy server enabled so Kimi -> Antigravity messages land in the same Left pane.\n` : ""),
       );
     },
   );

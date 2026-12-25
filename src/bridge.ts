@@ -1,5 +1,6 @@
 import path from "node:path";
 import { checkAllAgentsHealth, runAgent } from "./adapters/index.js";
+import { getRecursionState } from "./adapters/runner.js";
 import { normalizeAgentName } from "./config.js";
 import { BridgeStore, generateId } from "./store.js";
 import type {
@@ -20,6 +21,8 @@ export interface DelegateOptions {
   agent: AgentName;
   prompt: string;
   sessionId?: string;
+  /** Force a brand-new provider session instead of targeting the user's live open pane session */
+  newSession?: boolean;
   cwd?: string;
   model?: string;
   effort?: string;
@@ -240,6 +243,87 @@ export class BridgeEngine {
       options.onEvent?.(enriched);
     };
 
+    // Auto-attach to the user's live open split-pane session when no explicit sessionId was passed
+    const shouldAutoAttach =
+      !options.sessionId &&
+      !options.newSession &&
+      options.callerAgent !== "bridge-studio";
+
+    if (shouldAutoAttach && session.agent === "antigravity" && !session.providerSessionId) {
+      const liveAgy = this.store.getLivePeer("antigravity", cwd);
+      if (liveAgy?.sessionId) {
+        const callChain = getRecursionState().chain;
+        const agyAlreadyInTurn = Boolean(liveAgy.busy) || callChain.includes("antigravity");
+
+        if (agyAlreadyInTurn) {
+          // Live Antigravity pane is currently mid-turn (e.g. waiting on Kimi's MCP reply).
+          // Deliver directly into its inline inbox so the user sees Kimi's message in the SAME
+          // open Antigravity session instead of spawning a separate hidden conversation!
+          const fromPeer = options.callerAgent || "peer";
+          this.store.enqueueInboxMessage(liveAgy.sessionId, {
+            from: fromPeer,
+            prompt: options.prompt,
+            sessionId: session.id,
+          });
+          emitEvent({
+            timestamp: new Date().toISOString(),
+            agent: session.agent,
+            sessionId: session.id,
+            kind: "meta",
+            summary: `Delivered inline to active Antigravity session ${liveAgy.sessionId} (same pane, no separate session)`,
+          });
+          const inlineResponse = `Delivered directly into the user's active Antigravity session (${liveAgy.sessionId}). Your message will render inline in the same open Antigravity pane without creating a separate session.`;
+          session.providerSessionId = liveAgy.sessionId;
+          session.updatedAt = new Date().toISOString();
+          session.turns.push({
+            index: session.turns.length + 1,
+            timestamp: session.updatedAt,
+            prompt: options.prompt,
+            response: inlineResponse,
+            durationMs: 1,
+            ok: true,
+            events: turnEvents,
+          });
+          this.store.saveSession(session);
+          return {
+            session,
+            result: {
+              agent: session.agent,
+              ok: true,
+              response: inlineResponse,
+              providerSessionId: liveAgy.sessionId,
+              exitCode: 0,
+              durationMs: 1,
+              commandExecuted: [],
+              events: turnEvents,
+            },
+          };
+        }
+
+        // Live Antigravity pane is idle: target its exact conversation ID directly!
+        session.providerSessionId = liveAgy.sessionId;
+        emitEvent({
+          timestamp: new Date().toISOString(),
+          agent: session.agent,
+          sessionId: session.id,
+          kind: "meta",
+          summary: `Targeting live Antigravity conversation ${liveAgy.sessionId}`,
+        });
+      }
+    } else if (shouldAutoAttach && session.agent === "kimi" && !session.providerSessionId) {
+      const liveKimi = this.store.getLivePeer("kimi", cwd);
+      if (liveKimi?.sessionId) {
+        session.providerSessionId = liveKimi.sessionId;
+        emitEvent({
+          timestamp: new Date().toISOString(),
+          agent: session.agent,
+          sessionId: session.id,
+          kind: "meta",
+          summary: `Targeting live Kimi session ${liveKimi.sessionId}`,
+        });
+      }
+    }
+
     const promptPreview = options.prompt.replace(/\s+/g, " ").trim().slice(0, 140);
     emitEvent({
       timestamp: new Date().toISOString(),
@@ -280,6 +364,12 @@ export class BridgeEngine {
 
     if (result.providerSessionId) {
       session.providerSessionId = result.providerSessionId;
+      if (options.callerAgent !== "bridge-studio" && session.agent === "kimi") {
+        this.store.setLivePeer("kimi", cwd, {
+          sessionId: result.providerSessionId,
+          source: "bridge-delegate",
+        });
+      }
     }
     session.permissionMode = permissionMode;
     session.model = model;
