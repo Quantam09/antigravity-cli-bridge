@@ -8,6 +8,31 @@ import type {
 } from "../types.js";
 import { composePrompt, safeJsonParse, spawnCli } from "./runner.js";
 
+function truncatePreview(text: string, maxLen = 180): string {
+  const clean = text.replace(/\r?\n/g, " ↵ ").replace(/\s+/g, " ").trim();
+  return clean.length <= maxLen ? clean : clean.slice(0, maxLen - 1) + "…";
+}
+
+function summarizeParams(params: unknown): string {
+  if (!params || typeof params !== "object") return "";
+  const obj = params as Record<string, unknown>;
+  const priority = ["Path", "path", "CommandLine", "command", "Query", "query", "DirectoryPath", "TargetFile"];
+  for (const k of priority) {
+    if (typeof obj[k] === "string" && obj[k]) {
+      return `${k}=${truncatePreview(obj[k] as string, 100)}`;
+    }
+  }
+  const keys = Object.keys(obj);
+  if (keys.length === 0) return "";
+  return truncatePreview(
+    keys
+      .slice(0, 3)
+      .map((k) => `${k}=${typeof obj[k] === "string" ? obj[k] : JSON.stringify(obj[k])}`)
+      .join(", "),
+    110,
+  );
+}
+
 /**
  * Adapter for Google Antigravity CLI (`agy`).
  *
@@ -79,22 +104,78 @@ export async function runAntigravity(
         conversationId = obj.conversation_id;
       }
 
-      if (obj.event === "step_update" && obj.step_update && typeof obj.step_update === "object") {
+      if (obj.event === "init") {
+        emit({
+          kind: "meta",
+          summary: `Antigravity CLI${model ? ` (${model})` : ""}${conversationId ? ` · ${conversationId.slice(0, 8)}` : ""}`,
+        });
+      } else if (obj.event === "step_update" && obj.step_update && typeof obj.step_update === "object") {
         const step = obj.step_update as Record<string, unknown>;
         if (typeof step.conversation_id === "string" && step.conversation_id) {
           conversationId = step.conversation_id;
         }
-        if (step.step_type === "agent_response" && typeof step.text_delta === "string") {
-          streamedText += step.text_delta;
-          req.onDelta?.(step.text_delta);
-        } else if (typeof step.step_type === "string" && step.step_type !== "agent_response") {
+        const stepType = typeof step.step_type === "string" ? step.step_type : "";
+        const state = typeof step.state === "string" ? step.state : "";
+
+        if (stepType === "agent_response") {
+          if (typeof step.thinking_delta === "string" && step.thinking_delta.trim()) {
+            emit({ kind: "thinking", summary: truncatePreview(step.thinking_delta, 180) });
+          }
+          if (typeof step.text_delta === "string" && step.text_delta) {
+            streamedText += step.text_delta;
+            req.onDelta?.(step.text_delta);
+          }
+        } else if (stepType === "thinking" || stepType === "thought") {
+          const t = typeof step.text === "string" ? step.text : typeof step.summary === "string" ? step.summary : "";
+          if (t.trim()) emit({ kind: "thinking", summary: truncatePreview(t, 180) });
+        } else if (stepType === "tool") {
+          const toolInfo =
+            step.tool_info && typeof step.tool_info === "object"
+              ? (step.tool_info as Record<string, unknown>)
+              : undefined;
+          const toolName =
+            (typeof step.tool_name === "string" && step.tool_name) ||
+            (toolInfo && typeof toolInfo.name === "string" && toolInfo.name) ||
+            "tool";
+
+          if (state === "ACTIVE") {
+            const argSummary = summarizeParams(toolInfo?.parameters);
+            emit({
+              kind: "tool_call",
+              toolName,
+              summary: argSummary ? `${toolName}(${argSummary})` : `${toolName}()`,
+              detail: toolInfo?.parameters ? JSON.stringify(toolInfo.parameters).slice(0, 600) : undefined,
+            });
+          } else if (state === "DONE") {
+            const output = toolInfo && typeof toolInfo.output === "string" ? toolInfo.output : "completed";
+            const dur =
+              typeof step.duration_seconds === "number" ? ` (${step.duration_seconds.toFixed(2)}s)` : "";
+            emit({
+              kind: "tool_result",
+              toolName,
+              summary: `${toolName} -> ${truncatePreview(output, 160)}${dur}`,
+            });
+          } else if (state === "ERROR") {
+            const errObj =
+              toolInfo?.error && typeof toolInfo.error === "object"
+                ? (toolInfo.error as Record<string, unknown>)
+                : undefined;
+            const errText =
+              (errObj && typeof errObj.message === "string" && errObj.message) || "tool failed";
+            emit({
+              kind: "error",
+              toolName,
+              summary: `${toolName} error: ${truncatePreview(errText, 160)}`,
+            });
+          }
+        } else if (stepType && stepType !== "user_input" && stepType !== "system_message") {
           const summary =
             typeof step.summary === "string"
               ? step.summary
               : typeof step.tool_name === "string"
                 ? step.tool_name
-                : step.step_type;
-          emit({ kind: "tool_call", toolName: String(step.tool_name ?? step.step_type), summary });
+                : stepType;
+          emit({ kind: "meta", summary });
         }
       } else if (obj.event === "result" && obj.result && typeof obj.result === "object") {
         const res = obj.result as Record<string, unknown>;

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { Command } from "commander";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +8,7 @@ import { BridgeEngine } from "./bridge.js";
 import { loadConfig, normalizeAgentName } from "./config.js";
 import { startMcpStdioServer } from "./mcp-server.js";
 import { buildSetupGuides, writeJsonMcpConfig } from "./setup-guides.js";
+import { startStudioServer } from "./studio-server.js";
 import type { AgentActivityEvent, CollabMode, PermissionMode } from "./types.js";
 
 const COLORS = {
@@ -571,6 +573,150 @@ program
       process.exit(0);
     });
   });
+
+// --- studio ---
+program
+  .command("studio")
+  .alias("ui")
+  .description("Launch the Parallel Peer Chat Studio web UI (Antigravity | Kimi | Codex side-by-side)")
+  .option("-p, --port <port>", "Port to bind on 127.0.0.1", (v) => Number(v), 4477)
+  .option("-H, --host <host>", "Host interface to bind", "127.0.0.1")
+  .option("-a, --agents <list>", "Initial visible side-by-side peer columns", "antigravity,kimi")
+  .option("-C, --cwd <dir>", "Shared workspace directory", process.cwd())
+  .option("--read-only", "Start in read-only mode instead of workspace write")
+  .option("--no-open", "Do not automatically open the browser")
+  .action(
+    async (opts: {
+      port: number;
+      host: string;
+      agents: string;
+      cwd: string;
+      readOnly?: boolean;
+      open: boolean;
+    }) => {
+      const agents = opts.agents
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const { url } = await startStudioServer({
+        port: opts.port,
+        host: opts.host,
+        cwd: opts.cwd,
+        agents,
+        permissionMode: opts.readOnly ? "read-only" : undefined,
+      });
+
+      process.stdout.write(
+        `${COLORS.bold}Antigravity CLI Bridge — Parallel Studio${COLORS.reset}\n`,
+      );
+      process.stdout.write(`URL:       ${COLORS.cyan}${url}${COLORS.reset}\n`);
+      process.stdout.write(`Workspace: ${path.resolve(opts.cwd)}\n`);
+      process.stdout.write(
+        `Peers:     ${agents.map((a) => colorAgent(normalizeAgentName(a))).join("  |  ")}\n`,
+      );
+      process.stdout.write(`${COLORS.dim}Press Ctrl+C to stop.${COLORS.reset}\n`);
+
+      if (opts.open) {
+        try {
+          if (process.platform === "win32") {
+            spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore" }).unref();
+          } else if (process.platform === "darwin") {
+            spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
+          } else {
+            spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
+          }
+        } catch {
+          // Non-fatal if browser open fails in headless shell
+        }
+      }
+    },
+  );
+
+// --- split ---
+program
+  .command("split")
+  .description("Open side-by-side native interactive CLI panes (e.g. agy | kimi) in Windows Terminal")
+  .option("-a, --agents <list>", "Comma-separated peer CLIs to open side-by-side", "antigravity,kimi")
+  .option("-C, --cwd <dir>", "Shared working directory for all panes", process.cwd())
+  .option("--with-watch", "Add a bottom live agy-bridge watch pane")
+  .option("--dry-run", "Print the launch command without spawning")
+  .action(
+    (opts: { agents: string; cwd: string; withWatch?: boolean; dryRun?: boolean }) => {
+      const config = loadConfig(opts.cwd);
+      const cwd = path.resolve(opts.cwd);
+      const list = opts.agents
+        .split(",")
+        .map((s) => normalizeAgentName(s))
+        .filter(Boolean);
+
+      if (list.length === 0) {
+        process.stderr.write("Provide at least one agent (e.g. --agents agy,kimi)\n");
+        process.exitCode = 1;
+        return;
+      }
+
+      if (process.platform !== "win32") {
+        process.stdout.write(
+          `Native Windows Terminal split is Windows-only. On macOS/Linux, run \`agy-bridge studio\` or launch in tmux:\n` +
+            `  tmux new-session -c "${cwd}" '${config.agents[list[0]]?.command ?? list[0]}'` +
+            list
+              .slice(1)
+              .map((a) => ` \\; split-window -h -c "${cwd}" '${config.agents[a]?.command ?? a}'`)
+              .join("") +
+            "\n",
+        );
+        return;
+      }
+
+      const wtArgs: string[] = [];
+      list.forEach((agent, idx) => {
+        const cmd = config.agents[agent]?.command ?? agent;
+        const title = agent.charAt(0).toUpperCase() + agent.slice(1);
+        if (idx === 0) {
+          wtArgs.push("-d", cwd, "--title", title, "powershell", "-NoExit", "-Command", cmd);
+        } else {
+          wtArgs.push(";", "split-pane", "-V", "-d", cwd, "--title", title, "powershell", "-NoExit", "-Command", cmd);
+        }
+      });
+
+      if (opts.withWatch) {
+        wtArgs.push(
+          ";",
+          "split-pane",
+          "-H",
+          "-d",
+          cwd,
+          "--title",
+          "Bridge Watch",
+          "powershell",
+          "-NoExit",
+          "-Command",
+          "agy-bridge watch",
+        );
+      }
+
+      if (opts.dryRun) {
+        process.stdout.write(`wt ${wtArgs.join(" ")}\n`);
+        return;
+      }
+
+      const child = spawn("wt.exe", wtArgs, {
+        detached: true,
+        stdio: "ignore",
+      });
+      child.on("error", (err) => {
+        process.stderr.write(
+          `Failed to launch Windows Terminal (wt.exe): ${err.message}\n` +
+            `Try running \`agy-bridge studio\` for the browser-based parallel UI instead.\n`,
+        );
+        process.exitCode = 1;
+      });
+      child.unref();
+      process.stdout.write(
+        `Opened Windows Terminal parallel panes (${list.join(" | ")}${opts.withWatch ? " + watch" : ""}) in ${cwd}\n`,
+      );
+    },
+  );
 
 // --- doctor ---
 program

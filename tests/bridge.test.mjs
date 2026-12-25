@@ -9,6 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { BridgeEngine } from "../dist/bridge.js";
 import { loadConfig } from "../dist/config.js";
+import { startStudioServer } from "../dist/studio-server.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(__dirname, "..");
@@ -368,5 +369,92 @@ describe("Standalone CLI Commands", () => {
     assert.match(setupOut, /Claude Code CLI/);
     assert.match(setupOut, /OpenAI Codex CLI/);
     assert.match(setupOut, /Kimi Code CLI/);
+
+    const splitDry = execFileSync(
+      process.execPath,
+      [distCli, "split", "--agents", "agy,kimi", "--cwd", tmpDir, "--dry-run"],
+      { env, encoding: "utf8" },
+    );
+    assert.match(splitDry, /agy|antigravity/i);
+    assert.match(splitDry, /kimi/i);
+  });
+});
+
+describe("Parallel Peer Studio Server", () => {
+  it("serves studio UI, runs parallel turns across Antigravity and Kimi, supports blackboard & cross-review", async () => {
+    clearLogs();
+    const { server, url } = await startStudioServer({
+      port: 0,
+      cwd: tmpDir,
+      agents: ["antigravity", "kimi"],
+    });
+
+    try {
+      const htmlRes = await fetch(`${url}/`);
+      assert.equal(htmlRes.status, 200);
+      const html = await htmlRes.text();
+      assert.match(html, /Bridge Studio/);
+
+      const bbRes = await fetch(`${url}/api/blackboard`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "set", key: "goal", value: "Stay fast" }),
+      });
+      assert.equal(bbRes.status, 200);
+
+      const sendRes = await fetch(`${url}/api/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          prompt: "Compare approaches in parallel",
+          agents: ["antigravity", "kimi"],
+        }),
+      });
+      assert.equal(sendRes.status, 202);
+
+      // Wait until both parallel turns finish
+      let snapshot;
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        const stRes = await fetch(`${url}/api/state`);
+        snapshot = await stRes.json();
+        if (
+          snapshot.peers.antigravity.turns[0]?.status === "done" &&
+          snapshot.peers.kimi.turns[0]?.status === "done"
+        ) {
+          break;
+        }
+      }
+      assert.equal(snapshot.peers.antigravity.turns[0]?.status, "done");
+      assert.equal(snapshot.peers.kimi.turns[0]?.status, "done");
+      assert.match(snapshot.peers.antigravity.turns[0].response, /antigravity handled prompt/);
+      assert.match(snapshot.peers.kimi.turns[0].response, /kimi handled prompt/);
+
+      // Trigger parallel cross-review between both peers
+      const crossRes = await fetch(`${url}/api/crosstalk`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agents: ["antigravity", "kimi"] }),
+      });
+      assert.equal(crossRes.status, 202);
+
+      for (let i = 0; i < 40; i++) {
+        await new Promise((r) => setTimeout(r, 100));
+        const stRes = await fetch(`${url}/api/state`);
+        snapshot = await stRes.json();
+        if (
+          snapshot.peers.antigravity.turns[1]?.status === "done" &&
+          snapshot.peers.kimi.turns[1]?.status === "done"
+        ) {
+          break;
+        }
+      }
+      assert.equal(snapshot.peers.antigravity.turns.length, 2);
+      assert.equal(snapshot.peers.kimi.turns.length, 2);
+      assert.equal(snapshot.peers.antigravity.turns[1].status, "done");
+      assert.equal(snapshot.peers.kimi.turns[1].status, "done");
+    } finally {
+      await new Promise((resolve) => server.close(() => resolve()));
+    }
   });
 });
